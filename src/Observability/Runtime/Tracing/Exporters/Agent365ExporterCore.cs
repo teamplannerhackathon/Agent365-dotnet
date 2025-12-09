@@ -4,6 +4,7 @@
 
 using Microsoft.Agents.A365.Observability.Runtime.Common;
 using Microsoft.Agents.A365.Observability.Runtime.Tracing.Scopes;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OpenTelemetry;
@@ -26,6 +27,7 @@ namespace Microsoft.Agents.A365.Observability.Runtime.Tracing.Exporters
     public class Agent365ExporterCore
     {
         private const string CorrelationIdHeaderKey = "x-ms-correlation-id";
+        private const string TenantIdHeaderKey = "x-ms-tenant-id";
         private readonly ExportFormatter _formatter;
         private readonly ILogger<Agent365ExporterCore> _logger;
 
@@ -86,9 +88,11 @@ namespace Microsoft.Agents.A365.Observability.Runtime.Tracing.Exporters
         /// <returns>The endpoint path string.</returns>
         public string BuildEndpointPath(string agentId, bool useS2SEndpoint)
         {
-            return useS2SEndpoint
-                ? $"/maven/agent365/service/agents/{agentId}/traces"
-                : $"/maven/agent365/agents/{agentId}/traces";
+            return EnvironmentUtils.IsCustomDomainEnabled()
+                ? $"/agents/{agentId}/traces"
+                : useS2SEndpoint
+                    ? $"/maven/agent365/service/agents/{agentId}/traces"
+                    : $"/maven/agent365/agents/{agentId}/traces";
         }
 
         /// <summary>
@@ -97,7 +101,7 @@ namespace Microsoft.Agents.A365.Observability.Runtime.Tracing.Exporters
         /// <param name="endpoint">The base endpoint.</param>
         /// <param name="endpointPath">The endpoint path.</param>
         /// <returns>The full request URI string.</returns>
-        public string BuildRequestUri(string endpoint, string endpointPath)
+        public static string BuildRequestUri(string endpoint, string endpointPath)
         {
             return $"https://{endpoint}{endpointPath}?api-version=1";
         }
@@ -124,11 +128,11 @@ namespace Microsoft.Agents.A365.Observability.Runtime.Tracing.Exporters
                 var json = _formatter.FormatMany(activities, resource);
                 using var content = new StringContent(json, Encoding.UTF8, "application/json");
 
-                var ppapiDiscovery = new PowerPlatformApiDiscovery(options.ClusterCategory);
-                var ppapiEndpoint = ppapiDiscovery.GetTenantIslandClusterEndpoint(tenantId);
-
-                var endpointPath = BuildEndpointPath(agentId, options.UseS2SEndpoint);
-                var requestUri = BuildRequestUri(ppapiEndpoint, endpointPath);
+                string endpointPath = this.BuildEndpointPath(agentId: agentId, useS2SEndpoint: options.UseS2SEndpoint);
+                var endpoint = EnvironmentUtils.IsCustomDomainEnabled()
+                    ? new Agent365EndpointDiscovery(options.ClusterCategory).GetHost()
+                    : new PowerPlatformApiDiscovery(options.ClusterCategory).GetTenantIslandClusterEndpoint(tenantId);
+                var requestUri = Agent365ExporterCore.BuildRequestUri(endpoint, endpointPath);
 
                 using var request = new HttpRequestMessage(HttpMethod.Post, requestUri)
                 {
@@ -148,6 +152,11 @@ namespace Microsoft.Agents.A365.Observability.Runtime.Tracing.Exporters
 
                 if (!string.IsNullOrEmpty(token))
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+                if (EnvironmentUtils.IsCustomDomainEnabled() && !string.IsNullOrEmpty(tenantId))
+                {
+                    request.Headers.TryAddWithoutValidation(Agent365ExporterCore.TenantIdHeaderKey, tenantId);
+                }
 
                 HttpResponseMessage? resp = null;
                 try
